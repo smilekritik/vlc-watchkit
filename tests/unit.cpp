@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <json.hpp>
 #include <windows.h>
 
 using namespace addon;
@@ -124,19 +125,28 @@ void rich_presence(const fs::path& directory)
     data.settings.bindings[2] = {VK_F12, control};
     check(data.save_settings(), "write shortcut fixture");
     const auto config = directory / L"settings.json";
-    std::string saved;
+    nlohmann::json saved;
     {
         std::ifstream stream(config);
-        saved.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+        stream >> saved;
     }
-    const auto version = saved.find("\"version\": 2");
-    check(version != std::string::npos, "use current settings version");
-    saved[version + 11] = '1';
-    std::ofstream(config) << saved;
+    check(saved.at("version") == 2, "use current settings version");
+    const auto media_info = static_cast<unsigned>(Action::media_info);
+    saved.at("bindings").erase(media_info);
+    saved["version"] = 1;
+    std::ofstream(config) << saved.dump();
     Store upgraded(directory);
     check(!upgraded.has_read_errors() && upgraded.settings.bindings[0] == Binding{VK_MULTIPLY, 0} &&
           upgraded.settings.bindings[1] == Binding{VK_NUMPAD9, 0} &&
-          upgraded.settings.bindings[2] == Binding{VK_F12, control}, "migrate old default hotkeys and keep custom ones");
+          upgraded.settings.bindings[2] == Binding{VK_F12, control} && upgraded.settings.bindings[media_info] == Binding{'I', 0},
+          "migrate old default hotkeys, add media information and keep custom ones");
+
+    saved["version"] = 2;
+    saved["bindings"][2] = {{"key", static_cast<unsigned>('I')}, {"modifiers", 0}};
+    std::ofstream(config) << saved.dump();
+    Store custom(directory);
+    check(!custom.has_read_errors() && custom.settings.bindings[2] == Binding{'I', 0} &&
+          custom.settings.bindings[media_info] == Binding{'I', shift}, "keep an existing assignment for I");
 }
 
 void controls()

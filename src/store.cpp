@@ -48,7 +48,7 @@ bool write(const fs::path& file, const json& data)
 Bindings default_bindings()
 {
     return {{{VK_MULTIPLY, 0}, {VK_NUMPAD9, 0}, {VK_NUMPAD9, control}, {VK_PRIOR, 0}, {VK_NEXT, 0},
-             {VK_HOME, 0}, {VK_ADD, 0}, {VK_SUBTRACT, 0}, {'T', 0}}};
+             {VK_HOME, 0}, {VK_ADD, 0}, {VK_SUBTRACT, 0}, {'T', 0}, {'I', 0}}};
 }
 
 bool supported_binding(Binding binding)
@@ -104,13 +104,23 @@ Store::Store(fs::path directory) : directory_(std::move(directory))
         if (!loaded.application_id.empty() && !valid_application_id(loaded.application_id))
             loaded.application_id.clear();
         const auto& bindings = data.at("bindings");
-        for (unsigned i = 0; i < loaded.bindings.size(); ++i) {
+        constexpr auto media_info = static_cast<unsigned>(Action::media_info);
+        const auto count = bindings.size() == media_info ? media_info : loaded.bindings.size();
+        for (unsigned i = 0; i < count; ++i) {
             const auto& value = bindings.at(i);
             Binding binding{value.at("key").get<unsigned>(), value.at("modifiers").get<unsigned>()};
             if (!supported_binding(binding) ||
                 std::find(loaded.bindings.begin(), loaded.bindings.begin() + i, binding) != loaded.bindings.begin() + i)
                 throw json::type_error::create(302, "Invalid shortcut", &value);
             loaded.bindings[i] = binding;
+        }
+        if (bindings.size() == media_info) {
+            auto& shortcut = loaded.bindings.back();
+            const auto used = [&](Binding candidate) {
+                return std::find(loaded.bindings.begin(), loaded.bindings.end() - 1, candidate) != loaded.bindings.end() - 1;
+            };
+            if (used(shortcut)) shortcut.modifiers = shift;
+            for (unsigned key = VK_F13; used(shortcut); ++key) shortcut = {key, 0};
         }
         if (data.at("version") == 1) {
             constexpr std::array<Binding, 3> old{{{VK_F9, 0}, {VK_F10, 0}, {VK_F10, shift}}};

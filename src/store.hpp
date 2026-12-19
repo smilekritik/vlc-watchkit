@@ -7,7 +7,7 @@
 
 namespace addon {
 enum class Action : unsigned {
-    discord, bookmark, bookmarks, speed_up, speed_down, speed_normal, speed_fast, speed_slow, time, count
+    discord, bookmark, bookmarks, speed_up, speed_down, speed_normal, speed_fast, speed_slow, time, media_info, count
 };
 struct Binding {
     unsigned key{};
@@ -19,7 +19,7 @@ using Bindings = std::array<Binding, static_cast<unsigned>(Action::count)>;
 inline constexpr std::array action_names{
     "Toggle Discord status", "Add a bookmark", "Show all bookmarks", "Increase speed by 0.05x",
     "Decrease speed by 0.05x", "Reset speed to 1.00x", "Increase speed (large step)",
-    "Decrease speed (large step)", "Show playback time"
+    "Decrease speed (large step)", "Show playback time", "Toggle media information"
 };
 Bindings default_bindings();
 bool supported_binding(Binding binding);

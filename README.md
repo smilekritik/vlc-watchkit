@@ -58,6 +58,7 @@ Run one command, then reopen VLC. Dark mode uses VLC's dark palette and Qt Fusio
 | Home | Set video speed to 1.00× and remember it |
 | NumPad + / NumPad − | Use a large speed step |
 | T | Show speed, real time remaining, and expected finish time |
+| I | Open or close Media Information |
 | NumPad * | Toggle Discord Rich Presence and remember the choice |
 | NumPad 9 | Pause and add a timestamped bookmark with a comment |
 | Ctrl+NumPad 9 | Browse all saved bookmarks |
@@ -65,6 +66,8 @@ Run one command, then reopen VLC. Dark mode uses VLC's dark palette and Qt Fusio
 To change a shortcut, double-click its row in **View > WatchKit Settings**, press the new combination, then click **Save**. **Restore defaults** resets the shortcut list. Shortcuts apply when a VLC player window has focus. Matching shortcuts take priority over VLC's original actions.
 
 Turn on Num Lock for the default bookmark shortcuts.
+
+Press **I** during playback to open **Media Information**. Use **Video** for resolution, frame rate, and codec, **Audio** for sound formats and tracks, and **Subtitles** for subtitle tracks. Select a track and press **Enter**, double-click it, or use the button below its list. Choose **Off** to turn a track type off. In **Metadata**, select a row to read the full field name and value below the table. Use **Copy field** to copy both. Playback continues while the window is open. Press **I** again or **Esc** to close it.
 
 ## Playback and bookmarks
 

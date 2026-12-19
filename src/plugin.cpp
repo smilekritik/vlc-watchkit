@@ -28,6 +28,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr char menu_command[] = "vlc-addon-menu-command";
 constexpr unsigned state = 1, video = 2, rate = 4, metadata = 8, position = 16;
+constexpr unsigned media_details = 32;
 thread_local bool adding = false;
 
 std::string take(char* value)
@@ -51,6 +52,99 @@ struct InputRelease {
     void operator()(input_thread_t* value) const { if (value) vlc_object_release(value); }
 };
 using Input = std::unique_ptr<input_thread_t, InputRelease>;
+
+const char* track_variable(TrackKind kind)
+{
+    return kind == TrackKind::audio ? "audio-es" : "spu-es";
+}
+
+std::vector<MediaTrack> available_tracks(input_thread_t* input, TrackKind kind)
+{
+    struct Choices {
+        vlc_value_t values{}, labels{};
+        ~Choices() { if (values.p_list) var_FreeList(&values, &labels); }
+    } choices;
+    const auto* name = track_variable(kind);
+    if (var_Change(input, name, VLC_VAR_GETCHOICES, &choices.values, &choices.labels) != VLC_SUCCESS)
+        return {};
+
+    const auto current = var_GetInteger(input, name);
+    std::vector<MediaTrack> tracks;
+    for (int i = 0; i < choices.values.p_list->i_count; ++i) {
+        const auto id = choices.values.p_list->p_values[i].i_int;
+        const auto* label = choices.labels.p_list->p_values[i].psz_string;
+        auto title = id == -1 ? L"Off" : label && *label ? wide(label) : L"Track " + std::to_wstring(i + 1);
+        tracks.push_back({id, std::move(title), id == current});
+    }
+    return tracks;
+}
+
+void read_stream_formats(input_item_t* item, MediaInfo& info)
+{
+    const vlc_mutex_locker lock(&item->lock);
+    for (int i = 0; i < item->i_es; ++i) {
+        const auto& format = *item->es[i];
+        if (format.i_cat != VIDEO_ES && format.i_cat != AUDIO_ES) continue;
+        const auto description = vlc_fourcc_GetDescription(format.i_cat, format.i_codec);
+        auto& formats = format.i_cat == VIDEO_ES ? info.video_formats : info.audio_formats;
+        auto& entry = formats.emplace_back(description && *description ? wide(description) : L"Unknown", L"");
+        const auto append = [&](std::wstring property) {
+            if (!entry.properties.empty()) entry.properties += L" \u00b7 ";
+            entry.properties += property;
+        };
+        if (format.i_cat == VIDEO_ES) {
+            const auto& video_format = format.video;
+            const auto width = video_format.i_visible_width ? video_format.i_visible_width : video_format.i_width;
+            const auto height = video_format.i_visible_height ? video_format.i_visible_height : video_format.i_height;
+            if (width && height) append(std::to_wstring(width) + L" \u00d7 " + std::to_wstring(height));
+            if (video_format.i_frame_rate && video_format.i_frame_rate_base) {
+                const auto base = video_format.i_frame_rate_base;
+                const auto fps = (static_cast<std::uint64_t>(video_format.i_frame_rate) * 1000 + base / 2) / base;
+                auto caption = std::to_wstring(fps / 1000);
+                if (const auto fraction = fps % 1000) {
+                    auto digits = std::to_wstring(1000 + fraction).substr(1);
+                    while (digits.back() == L'0') digits.pop_back();
+                    caption += L"." + digits;
+                }
+                append(caption + L" fps");
+            }
+        } else {
+            if (format.audio.i_rate) append(std::to_wstring(format.audio.i_rate) + L" Hz");
+            if (format.audio.i_channels) append(std::to_wstring(format.audio.i_channels) +
+                                                  (format.audio.i_channels == 1 ? L" channel" : L" channels"));
+        }
+        if (format.i_bitrate) append(std::to_wstring((static_cast<std::uint64_t>(format.i_bitrate) + 500) / 1000) + L" kbps");
+        if (entry.properties.empty()) entry.properties = L"\u2014";
+    }
+}
+
+std::vector<MediaTag> media_tags(input_item_t* item)
+{
+    const vlc_mutex_locker lock(&item->lock);
+    const auto* meta = item->p_meta;
+    if (!meta) return {};
+    std::vector<MediaTag> tags;
+    for (int i = 0; i < VLC_META_TYPE_COUNT; ++i) {
+        const auto field = static_cast<vlc_meta_type_t>(i);
+        const auto* value = vlc_meta_Get(meta, field);
+        if (!value || !*value) continue;
+        const auto* name = field == vlc_meta_DiscTotal ? "Number of discs"
+                         : field == vlc_meta_ESNowPlaying ? "Stream now playing" : vlc_meta_TypeToLocalizedString(field);
+        tags.emplace_back(wide(name), wide(value));
+    }
+    const auto free_names = [](char** names) {
+        for (auto** entry = names; *entry; ++entry) std::free(*entry);
+        std::free(names);
+    };
+    const std::unique_ptr<char*, decltype(free_names)> names(vlc_meta_CopyExtraNames(meta), free_names);
+    if (names) {
+        for (auto** entry = names.get(); *entry; ++entry) {
+            const auto* value = vlc_meta_GetExtra(meta, *entry);
+            if (value) tags.emplace_back(wide(*entry), wide(value));
+        }
+    }
+    return tags;
+}
 
 struct PlaylistLock {
     explicit PlaylistLock(playlist_t* value) : value(value) { playlist_Lock(value); }
@@ -98,6 +192,8 @@ private:
     void act(Action action);
     void change_speed(int step);
     void set_speed(int value);
+    MediaInfo media_info() const;
+    void select_track(TrackKind kind, std::int64_t id);
     void begin_bookmark();
     void save_bookmark(std::wstring comment);
     void close_bookmark(bool saved);
@@ -216,6 +312,8 @@ int Addon::media_event(vlc_object_t*, const char*, vlc_value_t, vlc_value_t valu
         case INPUT_EVENT_DEAD: flag = state; break;
         case INPUT_EVENT_ES:
         case INPUT_EVENT_VOUT: flag = video; break;
+        case INPUT_EVENT_LENGTH:
+        case INPUT_EVENT_ITEM_INFO: flag = media_details; break;
         case INPUT_EVENT_RATE: flag = rate; break;
         case INPUT_EVENT_ITEM_META: flag = metadata; break;
         case INPUT_EVENT_POSITION:
@@ -372,7 +470,8 @@ Ui& Addon::ui()
             [this](Settings settings) { return save_settings(std::move(settings)); },
             [this](Progress item) { resume_choice_ = false; open_at(item.path, item.position); },
             [this] { resume_choice_ = false; },
-            [this](int value) { set_speed(value); }
+            [this](int value) { set_speed(value); },
+            [this](TrackKind kind, std::int64_t id) { select_track(kind, id); }
         };
         ui_ = std::make_unique<Ui>(std::move(callbacks), var_InheritBool(interface_, "qt-dark-palette"));
     }
@@ -402,6 +501,7 @@ void Addon::finish()
     prompt_.reset();
     if (ui_) {
         ui_->hide_prompt();
+        ui_->hide_media_info();
         ui_->playback_status(nullptr, {});
     }
     discord_refresh_.reset();
@@ -512,6 +612,8 @@ void Addon::playback(unsigned flags)
     }
     sample_ = active && (video_ || (!store_->settings.application_id.empty() && store_->settings.discord_enabled));
     if (active) update_status();
+    if (ui_ && ui_->media_info_open() && (flags & (state | video | metadata | media_details)))
+        ui_->update_media_info(media_info());
     if (refresh) publish();
 }
 
@@ -674,6 +776,42 @@ void Addon::overlay(const std::wstring& message)
     }
 }
 
+MediaInfo Addon::media_info() const
+{
+    auto* item = input_GetItem(input_.get());
+    auto title = wide(take(input_item_GetTitle(item)));
+    if (title.empty()) title = title_.empty() ? L"Current media" : title_;
+    auto source = path_.empty() ? L"Playback source" : fs::path(path_).filename().wstring();
+    if (source == title) {
+        source = fs::path(path_).extension().wstring();
+        if (!source.empty()) source.erase(0, 1);
+    }
+    if (const auto duration = length(); duration > 0) {
+        if (!source.empty()) source += L" \u00b7 ";
+        source += clock_duration(duration);
+    }
+    MediaInfo info;
+    info.title = std::move(title);
+    info.source = std::move(source);
+    read_stream_formats(item, info);
+    info.audio = available_tracks(input_.get(), TrackKind::audio);
+    info.subtitles = available_tracks(input_.get(), TrackKind::subtitle);
+    info.tags = media_tags(item);
+    return info;
+}
+
+void Addon::select_track(TrackKind kind, std::int64_t id)
+{
+    const Input current(playlist_CurrentInput(playlist_));
+    if (!current || current.get() != input_.get()) return;
+    const auto tracks = available_tracks(current.get(), kind);
+    const auto track = std::ranges::find(tracks, id, &MediaTrack::id);
+    if (track == tracks.end() || track->current) return;
+    var_SetInteger(current.get(), track_variable(kind), id);
+    media_flags_.fetch_or(media_details);
+    SetEvent(wake_.handle);
+}
+
 void Addon::act(Action action)
 {
     switch (action) {
@@ -693,6 +831,10 @@ void Addon::act(Action action)
         case Action::speed_fast: set_speed(large_speed_step(speed(), true)); break;
         case Action::speed_slow: set_speed(large_speed_step(speed(), false)); break;
         case Action::time: overlay(playback_summary(speed(), length(), time(), playing())); break;
+        case Action::media_info:
+            if (ui_ && ui_->media_info_open()) ui_->hide_media_info();
+            else if (input_ && owner_) ui().show_media_info(media_info(), store_->settings.bindings[static_cast<unsigned>(action)]);
+            break;
         case Action::count: break;
     }
 }
@@ -779,6 +921,8 @@ bool Addon::save_settings(Settings settings)
         return false;
     }
     windows_->bindings(store_->settings.bindings);
+    const auto media_info = static_cast<unsigned>(Action::media_info);
+    if (ui_ && previous.bindings[media_info] != store_->settings.bindings[media_info]) ui_->hide_media_info();
     publish();
     return true;
 }

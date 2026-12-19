@@ -15,9 +15,11 @@ constexpr UINT opacity_interval_ms = 16;
 constexpr wchar_t window_class[] = L"VLCAddonWindow";
 enum Id {
     confirm = 100, dismiss, notes, search, list, open_item, edit_item, remove_item, bind_list, change_bind,
-    reset_binds, application, image, publish, capture, save_settings, publish_label, preview_upload
+    reset_binds, application, image, publish, capture, save_settings, publish_label, preview_upload,
+    format_list, audio_list, subtitle_list, use_audio, use_subtitle, video_tab, audio_tab, subtitle_tab,
+    metadata_tab, audio_formats_label, audio_format_list, metadata_list, metadata_details, copy_metadata
 };
-enum class Kind { prompt, add, library, edit, settings, capture, status, speed };
+enum class Kind { prompt, add, library, edit, settings, capture, status, speed, media_info };
 
 bool card(Kind kind)
 {
@@ -90,7 +92,8 @@ struct Ui::Impl {
         dark(dark), palette(dark ? dark_palette : light_palette),
         module(GetModuleHandleW(L"libvlc_addon_plugin.dll")),
         prompt_window(this, Kind::prompt), add_window(this, Kind::add), library_window(this, Kind::library),
-        edit_window(this, Kind::edit), settings_window(this, Kind::settings), capture_window(this, Kind::capture), status_window(this, Kind::status), speed_window(this, Kind::speed)
+        edit_window(this, Kind::edit), settings_window(this, Kind::settings), capture_window(this, Kind::capture),
+        status_window(this, Kind::status), speed_window(this, Kind::speed), media_window(this, Kind::media_info)
     {
         WNDCLASSW cls{};
         cls.lpfnWndProc = window_proc;
@@ -105,7 +108,8 @@ struct Ui::Impl {
 
     ~Impl()
     {
-        for (auto* window : {&speed_window, &status_window, &capture_window, &edit_window, &prompt_window, &add_window, &library_window, &settings_window})
+        for (auto* window : {&media_window, &speed_window, &status_window, &capture_window, &edit_window,
+                             &prompt_window, &add_window, &library_window, &settings_window})
             close(*window);
         DeleteObject(surface_brush);
         DeleteObject(field_brush);
@@ -148,10 +152,10 @@ struct Ui::Impl {
                 if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN) {
                     const auto dc = reinterpret_cast<HDC>(wp);
                     const auto child = reinterpret_cast<HWND>(lp);
-                    const bool editing = message == WM_CTLCOLOREDIT;
-                    SetBkColor(dc, editing ? window->ui->palette.field : window->ui->palette.surface);
+                    const bool field = message == WM_CTLCOLOREDIT || GetDlgCtrlID(child) == metadata_details;
+                    SetBkColor(dc, field ? window->ui->palette.field : window->ui->palette.surface);
                     SetTextColor(dc, child == window->secondary_label ? window->ui->palette.muted : window->ui->palette.text);
-                    return reinterpret_cast<LRESULT>(editing ? window->ui->field_brush : window->ui->surface_brush);
+                    return reinterpret_cast<LRESULT>(field ? window->ui->field_brush : window->ui->surface_brush);
                 }
                 if (message == WM_DRAWITEM) {
                     window->ui->paint_button(*window, *reinterpret_cast<DRAWITEMSTRUCT*>(lp));
@@ -169,12 +173,22 @@ struct Ui::Impl {
             if (message == WM_NOTIFY) {
                 const auto& notification = *reinterpret_cast<NMHDR*>(lp);
                 if (window->ui->dark && notification.code == NM_CUSTOMDRAW &&
-                    (notification.idFrom == list || notification.idFrom == bind_list))
+                    (notification.idFrom == list || notification.idFrom == bind_list || notification.idFrom == format_list ||
+                     notification.idFrom == audio_list || notification.idFrom == subtitle_list ||
+                     notification.idFrom == audio_format_list || notification.idFrom == metadata_list))
                     return window->ui->draw_table_row(*reinterpret_cast<NMLVCUSTOMDRAW*>(lp));
+                if (notification.idFrom == metadata_list && notification.code == LVN_ITEMCHANGED) {
+                    const auto& item = *reinterpret_cast<NMLISTVIEW*>(lp);
+                    if ((item.uNewState & LVIS_SELECTED) != (item.uOldState & LVIS_SELECTED))
+                        window->ui->update_metadata_details();
+                }
                 if (notification.idFrom == list && notification.code == NM_DBLCLK)
                     window->ui->command(*window, open_item, 0);
                 if (notification.idFrom == bind_list && notification.code == NM_DBLCLK)
                     window->ui->command(*window, change_bind, 0);
+                if ((notification.idFrom == audio_list || notification.idFrom == subtitle_list) &&
+                    notification.code == NM_DBLCLK && reinterpret_cast<NMITEMACTIVATE*>(lp)->iItem >= 0)
+                    window->ui->command(*window, notification.idFrom == audio_list ? use_audio : use_subtitle, 0);
                 return 0;
             }
             if (message == WM_NCDESTROY) {
@@ -438,14 +452,15 @@ struct Ui::Impl {
 
     void paint_button(Window& window, const DRAWITEMSTRUCT& button)
     {
-        const bool primary = button.CtlID == confirm || button.CtlID == save_settings || button.CtlID == open_item;
+        const bool primary = button.CtlID == confirm || button.CtlID == save_settings || button.CtlID == open_item ||
+            (window.kind == Kind::media_info && button.CtlID == static_cast<UINT>(media_section));
         FillRect(button.hDC, &button.rcItem, surface_brush);
         const bool down = (button.itemState & ODS_SELECTED) != 0;
         const auto background = primary ? (down ? palette.accent_pressed : palette.accent) : (down ? palette.button_pressed : palette.field);
         rounded_fill(button.hDC, button.rcItem, window.px(16), background);
         const auto prior = SelectObject(button.hDC, window.body ? window.body : GetStockObject(DEFAULT_GUI_FONT));
         SetBkMode(button.hDC, TRANSPARENT);
-        SetTextColor(button.hDC, primary ? palette.accent_text : palette.text);
+        SetTextColor(button.hDC, (button.itemState & ODS_DISABLED) ? palette.muted : primary ? palette.accent_text : palette.text);
         auto rect = button.rcItem;
         auto caption = get_text(button.hwndItem);
         DrawTextW(button.hDC, caption.c_str(), -1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -548,7 +563,8 @@ struct Ui::Impl {
     void button(Window& window, const wchar_t* text, int id, int x, int y, int w, bool primary = false)
     {
         widget(window, L"BUTTON", text,
-            WS_TABSTOP | (card(window.kind) || dark ? BS_OWNERDRAW : primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),
+            WS_TABSTOP | (card(window.kind) || dark || window.kind == Kind::media_info ? BS_OWNERDRAW :
+                          primary ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),
             id, x, y, w, card(window.kind) ? 40 : 28);
 
     }
@@ -663,6 +679,157 @@ struct Ui::Impl {
     static int selected(HWND control)
     {
         return ListView_GetNextItem(control, -1, LVNI_SELECTED);
+    }
+
+    void show_media_info(MediaInfo info, Binding shortcut)
+    {
+        auto& window = media_window;
+        if (!create(window, L"Media Information", 680, 407)) return;
+        media = {};
+        media_shortcut = shortcut;
+        media_section = video_tab;
+        window.heading_label = label(window, L"", 16, 14, 648, 28);
+        window.heading = CreateFontW(-window.px(18), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        if (window.heading) SendMessageW(window.heading_label, WM_SETFONT, reinterpret_cast<WPARAM>(window.heading), TRUE);
+        window.secondary_label = label(window, L"", 16, 44, 648);
+        button(window, L"Video", video_tab, 16, 73, 76);
+        button(window, L"Audio", audio_tab, 100, 73, 76);
+        button(window, L"Subtitles", subtitle_tab, 184, 73, 92);
+        button(window, L"Metadata", metadata_tab, 284, 73, 94);
+        window.focus = GetDlgItem(window.hwnd, video_tab);
+        table(window, format_list, 16, 116, 648, 230, {{L"Codec", 266}, {L"Properties", 356}});
+        table(window, audio_list, 16, 116, 648, 120, {{L"Audio track", 504}, {L"Status", 118}});
+        widget(window, L"STATIC", L"Audio formats", SS_NOPREFIX, audio_formats_label, 16, 246, 648, 22);
+        table(window, audio_format_list, 16, 268, 648, 78, {{L"Codec", 266}, {L"Properties", 356}});
+        table(window, subtitle_list, 16, 116, 648, 230, {{L"Subtitle track", 504}, {L"Status", 118}});
+        table(window, metadata_list, 16, 116, 648, 132, {{L"Field", 222}, {L"Value", 400}});
+        const auto details = widget(window, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_READONLY | ES_MULTILINE |
+                                    ES_AUTOVSCROLL, metadata_details, 16, 259, 648, 87, WS_EX_CLIENTEDGE);
+        if (dark) SetWindowTheme(details, L"DarkMode_Explorer", nullptr);
+        button(window, L"Use audio track", use_audio, 16, 364, 108);
+        button(window, L"Use subtitle track", use_subtitle, 16, 364, 116);
+        button(window, L"Copy field", copy_metadata, 16, 364, 96);
+        button(window, L"Close", dismiss, 580, 364, 84);
+        update_media_info(std::move(info));
+        show_media_section(video_tab);
+        show(window, true);
+    }
+
+    void show_media_section(int section)
+    {
+        const auto window = media_window.hwnd;
+        const auto show_controls = [&](int tab, std::initializer_list<int> controls) {
+            for (const auto id : controls) ShowWindow(GetDlgItem(window, id), tab == section ? SW_SHOW : SW_HIDE);
+            InvalidateRect(GetDlgItem(window, tab), nullptr, FALSE);
+        };
+        media_section = section;
+        show_controls(video_tab, {format_list});
+        show_controls(audio_tab, {audio_list, audio_formats_label, audio_format_list, use_audio});
+        show_controls(subtitle_tab, {subtitle_list, use_subtitle});
+        show_controls(metadata_tab, {metadata_list, metadata_details, copy_metadata});
+    }
+
+    void update_track_list(int list_id, int button_id, const std::vector<MediaTrack>& old_tracks,
+                           const std::vector<MediaTrack>& tracks)
+    {
+        const auto control = GetDlgItem(media_window.hwnd, list_id);
+        const auto index = selected(control);
+        std::optional<std::int64_t> selected_id;
+        if (index >= 0 && static_cast<std::size_t>(index) < old_tracks.size()) selected_id = old_tracks[index].id;
+        ListView_DeleteAllItems(control);
+        int new_selection = -1, current = -1;
+        for (std::size_t i = 0; i < tracks.size(); ++i) {
+            const auto& track = tracks[i];
+            row(control, static_cast<int>(i), {track.name, track.current ? L"Current" : L""});
+            if (track.id == selected_id) new_selection = static_cast<int>(i);
+            if (track.current) current = static_cast<int>(i);
+        }
+        if (tracks.empty()) row(control, 0, {L"None available"});
+        if (new_selection < 0) new_selection = current >= 0 ? current : 0;
+        if (!tracks.empty()) {
+            ListView_SetItemState(control, new_selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(control, new_selection, FALSE);
+        }
+        EnableWindow(GetDlgItem(media_window.hwnd, button_id), !tracks.empty());
+    }
+
+    void update_format_list(int id, const std::vector<MediaFormat>& formats)
+    {
+        const auto control = GetDlgItem(media_window.hwnd, id);
+        ListView_DeleteAllItems(control);
+        for (std::size_t i = 0; i < formats.size(); ++i)
+            row(control, static_cast<int>(i), {formats[i].codec, formats[i].properties});
+        if (formats.empty()) row(control, 0, {L"Stream details unavailable"});
+    }
+
+    void update_metadata_details()
+    {
+        const auto window = media_window.hwnd;
+        const auto index = selected(GetDlgItem(window, metadata_list));
+        const bool valid = index >= 0 && static_cast<std::size_t>(index) < media.tags.size();
+        const auto text = valid ? media.tags[index].name + L"\r\n" + media.tags[index].value : L"";
+        const auto details = GetDlgItem(window, metadata_details);
+        SetWindowTextW(details, text.c_str());
+        EnableWindow(GetDlgItem(window, copy_metadata), valid);
+    }
+
+    void update_metadata(std::wstring_view previous_name)
+    {
+        const auto control = GetDlgItem(media_window.hwnd, metadata_list);
+        ListView_DeleteAllItems(control);
+        int selection = 0;
+        for (std::size_t i = 0; i < media.tags.size(); ++i) {
+            const auto& tag = media.tags[i];
+            row(control, static_cast<int>(i), {tag.name, tag.value});
+            if (tag.name == previous_name) selection = static_cast<int>(i);
+        }
+        if (media.tags.empty()) row(control, 0, {L"No metadata available"});
+        else {
+            ListView_SetItemState(control, selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(control, selection, FALSE);
+        }
+        update_metadata_details();
+    }
+
+    void copy_metadata_field()
+    {
+        const auto details = GetDlgItem(media_window.hwnd, metadata_details);
+        if (!GetWindowTextLengthW(details)) return;
+        DWORD start = 0, end = 0;
+        SendMessageW(details, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        SendMessageW(details, EM_SETSEL, 0, -1);
+        SendMessageW(details, WM_COPY, 0, 0);
+        SendMessageW(details, EM_SETSEL, start, end);
+    }
+
+    void update_media_info(MediaInfo info)
+    {
+        auto& window = media_window;
+        if (!window.hwnd) return;
+        const bool initial = media.title.empty();
+        if (info.title != media.title) SetWindowTextW(window.heading_label, info.title.c_str());
+        if (info.source != media.source) SetWindowTextW(window.secondary_label, info.source.c_str());
+        if (initial || info.video_formats != media.video_formats) update_format_list(format_list, info.video_formats);
+        if (initial || info.audio_formats != media.audio_formats) update_format_list(audio_format_list, info.audio_formats);
+        if (initial || info.audio != media.audio) update_track_list(audio_list, use_audio, media.audio, info.audio);
+        if (initial || info.subtitles != media.subtitles) update_track_list(subtitle_list, use_subtitle, media.subtitles, info.subtitles);
+        const bool tags_changed = initial || info.tags != media.tags;
+        std::wstring previous_tag;
+        if (tags_changed) {
+            const auto index = selected(GetDlgItem(window.hwnd, metadata_list));
+            if (index >= 0 && static_cast<std::size_t>(index) < media.tags.size()) previous_tag = media.tags[index].name;
+        }
+        media = std::move(info);
+        if (tags_changed) update_metadata(previous_tag);
+    }
+
+    void use_track(TrackKind kind)
+    {
+        const bool audio = kind == TrackKind::audio;
+        const auto& tracks = audio ? media.audio : media.subtitles;
+        const auto index = selected(GetDlgItem(media_window.hwnd, audio ? audio_list : subtitle_list));
+        if (index >= 0 && static_cast<std::size_t>(index) < tracks.size()) callbacks.select_track(kind, tracks[index].id);
     }
 
     void show(Window& window, bool focus)
@@ -912,6 +1079,12 @@ struct Ui::Impl {
             case Kind::speed:
                 if (id == confirm || id == IDOK) apply_speed();
                 break;
+            case Kind::media_info:
+                if (id == use_audio) use_track(TrackKind::audio);
+                if (id == use_subtitle) use_track(TrackKind::subtitle);
+                if (id >= video_tab && id <= metadata_tab) show_media_section(id);
+                if (id == copy_metadata) copy_metadata_field();
+                break;
             case Kind::capture:
             case Kind::status: break;
         }
@@ -958,8 +1131,27 @@ struct Ui::Impl {
             else assign(key_message(message));
             return;
         }
-        for (auto* window : {&edit_window, &add_window, &library_window, &settings_window, &speed_window, &prompt_window}) {
+        for (auto* window : {&edit_window, &add_window, &library_window, &settings_window, &speed_window, &prompt_window, &media_window}) {
             if (window->hwnd && GetAncestor(message.hwnd, GA_ROOT) == window->hwnd) {
+                if (key && window->kind == Kind::media_info) {
+                    if (message.wParam == VK_ESCAPE || key_message(message) == media_shortcut) {
+                        if (message.wParam == VK_ESCAPE || !(message.lParam & (1L << 30))) close(*window);
+                        return;
+                    }
+                    const auto id = GetDlgCtrlID(message.hwnd);
+                    if (message.wParam == VK_RETURN && (id == audio_list || id == subtitle_list)) {
+                        use_track(id == audio_list ? TrackKind::audio : TrackKind::subtitle);
+                        return;
+                    }
+                    if (message.wParam == VK_RETURN && id >= video_tab && id <= metadata_tab) {
+                        show_media_section(id);
+                        return;
+                    }
+                    if (id == metadata_list && key_message(message) == Binding{'C', control}) {
+                        copy_metadata_field();
+                        return;
+                    }
+                }
                 if (key && message.wParam == VK_RETURN && (window->kind == Kind::add || window->kind == Kind::edit || window->kind == Kind::speed)
                     && GetKeyState(VK_SHIFT) >= 0) {
                     command(*window, confirm, 0);
@@ -981,7 +1173,7 @@ struct Ui::Impl {
     HWND owner = nullptr;
     HBRUSH surface_brush = CreateSolidBrush(palette.surface), field_brush = CreateSolidBrush(palette.field);
     bool registered = false;
-    Window prompt_window, add_window, library_window, edit_window, settings_window, capture_window, status_window, speed_window;
+    Window prompt_window, add_window, library_window, edit_window, settings_window, capture_window, status_window, speed_window, media_window;
     HWND status_tip = nullptr;
     RECT speed_area{};
     std::wstring status_text;
@@ -993,6 +1185,9 @@ struct Ui::Impl {
     std::vector<std::size_t> visible;
     std::size_t edited = 0;
     Settings draft;
+    MediaInfo media;
+    Binding media_shortcut{};
+    int media_section = video_tab;
     unsigned binding_index = 0;
 };
 
@@ -1012,6 +1207,10 @@ void Ui::reposition_prompt()
 void Ui::add_bookmark(const Bookmark& bookmark) { impl_->add(bookmark); }
 void Ui::show_bookmarks(const std::vector<Bookmark>& bookmarks) { impl_->show_bookmarks(bookmarks); }
 void Ui::show_settings(const Settings& settings) { impl_->show_settings(settings); }
+void Ui::show_media_info(MediaInfo info, Binding shortcut) { impl_->show_media_info(std::move(info), shortcut); }
+void Ui::update_media_info(MediaInfo info) { impl_->update_media_info(std::move(info)); }
+void Ui::hide_media_info() { impl_->close(impl_->media_window); }
+bool Ui::media_info_open() const { return impl_->media_window.hwnd != nullptr; }
 void Ui::playback_status(HWND player, std::wstring text, bool fullscreen) { impl_->playback_status(player, std::move(text), fullscreen); }
 void Ui::process(MSG& message) { impl_->process(message); }
 }
