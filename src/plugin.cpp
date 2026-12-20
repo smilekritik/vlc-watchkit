@@ -296,7 +296,10 @@ int Addon::append_event(vlc_object_t*, const char*, vlc_value_t, vlc_value_t val
 {
     auto& self = *static_cast<Addon*>(data);
     const auto* item = static_cast<playlist_item_t*>(value.p_address);
-    if (!adding && item && item->p_parent == self.playlist_->p_playing) {
+    // VLC queues startup files before Qt registers its video window provider.
+    // Leave those to VLC's own autostart, even if Qt loads before our timer fires.
+    if (!adding && item && item->p_parent == self.playlist_->p_playing &&
+        var_GetAddress(self.playlist_, "qt4-iface")) {
         self.appended_ = item->i_id;
         SetEvent(self.wake_.handle);
     }

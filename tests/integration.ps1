@@ -1,25 +1,25 @@
 param([string]$VlcDirectory = "$env:ProgramFiles\VideoLAN\VLC", [switch]$DarkTheme)
 $ErrorActionPreference = 'Stop'
 if (Get-Process vlc -ErrorAction SilentlyContinue) { throw 'Close VLC before running the integration test.' }
-if (!(Test-Path (Join-Path (Split-Path -Parent $PSScriptRoot) 'build/libvlc_addon_plugin.dll'))) { throw 'Build the addon before running this test.' }
 $root = Split-Path -Parent $PSScriptRoot
+$plugin = Join-Path $root 'build/libvlc_addon_plugin.dll'
+if (!(Test-Path -LiteralPath $plugin)) { throw 'Build the addon before running this test.' }
 . "$PSScriptRoot/window-tools.ps1"
 $vlc = Join-Path $VlcDirectory 'vlc.exe'
 $testDir = Join-Path $root ('build/integration-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testDir | Out-Null
 $previousPluginPath = $env:VLC_PLUGIN_PATH
 $previousDataDir = $env:VLC_ADDON_DATA_DIR
-$env:VLC_PLUGIN_PATH = Join-Path $root 'build'
-$env:VLC_ADDON_DATA_DIR = Join-Path $testDir 'data'
 $config = Join-Path $testDir 'vlcrc'
 $log = Join-Path $testDir 'vlc.log'
 
 function Wait-Until([scriptblock]$Check, [string]$Label, [int]$Seconds = 8) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt $Seconds) {
+        # Give posted keys a chance to run before polling files WatchKit is replacing.
+        Start-Sleep -Milliseconds 100
         $value = & $Check
         if ($value) { return $value }
-        Start-Sleep -Milliseconds 100
     }
     throw "Timed out waiting for $Label. Test files are in $testDir."
 }
@@ -38,7 +38,7 @@ function Read-AddonData([string]$File) {
 function Start-Vlc([string]$Path = '', [switch]$Forward) {
     $options = "--config=`"$config`" --no-media-library --no-qt-privacy-ask --avcodec-hw=none --no-metadata-network-access --no-plugins-cache --file-logging --logfile=`"$log`" --verbose=2"
     if ($Forward) { $options = "--config=" + [char]34 + $config + [char]34 + " --no-media-library --no-qt-privacy-ask --no-plugins-cache" }
-    if ($Path) { $options += ' "' + ([Uri]$Path).AbsoluteUri + '"' }
+    if ($Path) { $options += ' --started-from-file "' + ([Uri]$Path).AbsoluteUri + '"' }
     Start-Process -FilePath $vlc -ArgumentList $options -PassThru
 }
 
@@ -61,7 +61,12 @@ foreach ($file in @($next, $gap)) {
   "qt-dark-palette=$([int]$DarkTheme.IsPresent)") |
     Set-Content -LiteralPath $config -Encoding ascii
 $p = $null
+# VLC scans recursively. Older test players and release DLLs can also live under build.
+$testPlugin = Join-Path $testDir 'libvlc_addon_plugin.dll'
+Copy-Item -LiteralPath $plugin -Destination $testPlugin
 try {
+    $env:VLC_PLUGIN_PATH = $testDir
+    $env:VLC_ADDON_DATA_DIR = Join-Path $testDir 'data'
     $p = Start-Vlc $sample
     $player = Wait-Until { PlayerWindow $p.Id '*Example.S01E01*' } 'the first episode'
     Start-Sleep -Milliseconds 900
@@ -103,6 +108,12 @@ try {
     $null = Wait-Until { (Read-AddonData 'bookmarks.json').bookmarks.comment -eq 'Integration bookmark' } 'the bookmark on disk'
     Close-Vlc $p $player
     $firstLog = Get-Content -LiteralPath $log -Raw
+    if ($firstLog -match 'Starting a newly enqueued item in an idle player') {
+        throw 'WatchKit took over startup playback before VLC could start the file itself.'
+    }
+    if ($firstLog -notmatch 'using vout window module "qt"') {
+        throw 'Video was not embedded in the VLC interface.'
+    }
     if ($firstLog -notmatch "preparsing 'Example.S01E02.avi'") { throw 'The neighboring episode was not queued.' }
 
     $p = Start-Vlc $sample
@@ -130,4 +141,5 @@ try {
     if ($p -and !$p.HasExited -and $p.Path -eq $vlc) {
         if (!$p.CloseMainWindow() -or !$p.WaitForExit(3000)) { Stop-Process -Id $p.Id }
     }
+    Remove-Item -LiteralPath $testPlugin -Force
 }
